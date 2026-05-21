@@ -4,62 +4,25 @@ export const dynamic = 'force-dynamic';
 
 type Schedule = Record<string, Record<number, string>>;
 
-function parseScheduleGrid(html: string): Schedule {
-  const schedule: Schedule = {};
+type ESPNCompetitor = {
+  homeAway: 'home' | 'away';
+  team: { abbreviation: string };
+};
 
-  const rowRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-  const cellRegex = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
+type ESPNEvent = {
+  competitions: Array<{ competitors: ESPNCompetitor[] }>;
+};
 
-  let weekNumbers: number[] = [];
-  let headerFound = false;
+type ESPNScoreboard = {
+  events: ESPNEvent[];
+};
 
-  let rowMatch: RegExpExecArray | null;
-  while ((rowMatch = rowRegex.exec(html)) !== null) {
-    const rowHtml = rowMatch[1];
-    cellRegex.lastIndex = 0;
-
-    const cells: string[] = [];
-    let cellMatch: RegExpExecArray | null;
-    while ((cellMatch = cellRegex.exec(rowHtml)) !== null) {
-      const val = cellMatch[1]
-        .replace(/<[^>]+>/g, '')
-        .replace(/&amp;/g, '&')
-        .replace(/&nbsp;/g, ' ')
-        .replace(/[*+^]/g, '')
-        .trim();
-      cells.push(val);
-    }
-
-    if (cells.length === 0) continue;
-
-    // Detect the header row: first cell = "TEAM", rest are week numbers 1–18
-    if (!headerFound && cells[0].toUpperCase() === 'TEAM') {
-      weekNumbers = cells.slice(1).map(Number).filter(n => n >= 1 && n <= 18);
-      if (weekNumbers.length >= 17) {
-        headerFound = true;
-      }
-      continue;
-    }
-
-    if (!headerFound) continue;
-
-    // Skip repeated header rows (ESPN sometimes inserts them mid-table)
-    if (cells[0].toUpperCase() === 'TEAM') continue;
-
-    const abbr = cells[0].toUpperCase();
-    if (!abbr || abbr.length > 5) continue;
-
-    schedule[abbr] = {};
-    for (let i = 0; i < weekNumbers.length; i++) {
-      const week = weekNumbers[i];
-      const val = (cells[i + 1] ?? '').trim();
-      if (val && val.toUpperCase() !== 'BYE') {
-        schedule[abbr][week] = val;
-      }
-    }
-  }
-
-  return schedule;
+async function fetchWeek(year: string, week: number): Promise<ESPNEvent[]> {
+  const url = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?limit=16&seasontype=2&week=${week}&year=${year}`;
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) return [];
+  const data: ESPNScoreboard = await res.json();
+  return data.events ?? [];
 }
 
 export async function GET(request: Request) {
@@ -70,32 +33,39 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Invalid year format' }, { status: 400 });
   }
 
-  const url = `https://www.espn.com/nfl/schedulegrid/_/year/${year}`;
-
   try {
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.5',
-      },
-      next: { revalidate: 3600 },
-    });
+    const weeks = Array.from({ length: 18 }, (_, i) => i + 1);
+    const weekResults = await Promise.all(weeks.map(w => fetchWeek(year, w)));
 
-    if (!response.ok) {
-      return NextResponse.json(
-        { error: `ESPN returned ${response.status}. Try again or check the year.` },
-        { status: 502 }
-      );
+    const schedule: Schedule = {};
+    let totalGames = 0;
+
+    for (let i = 0; i < weeks.length; i++) {
+      const week = weeks[i];
+      for (const event of weekResults[i]) {
+        const comp = event.competitions[0];
+        if (!comp) continue;
+        const home = comp.competitors.find(c => c.homeAway === 'home');
+        const away = comp.competitors.find(c => c.homeAway === 'away');
+        if (!home || !away) continue;
+
+        const homeAbbr = home.team.abbreviation.toUpperCase();
+        const awayAbbr = away.team.abbreviation.toUpperCase();
+
+        if (!schedule[awayAbbr]) schedule[awayAbbr] = {};
+        if (!schedule[homeAbbr]) schedule[homeAbbr] = {};
+
+        schedule[awayAbbr][week] = `@${homeAbbr}`;
+        schedule[homeAbbr][week] = awayAbbr;
+        totalGames++;
+      }
     }
 
-    const html = await response.text();
-    const schedule = parseScheduleGrid(html);
     const teamCount = Object.keys(schedule).length;
 
     if (teamCount < 30) {
       return NextResponse.json(
-        { error: `Only parsed ${teamCount} teams — ESPN page structure may have changed. Expected 32.` },
+        { error: `Only found ${teamCount} teams across ${totalGames} games. The ${year} schedule may not be published yet.` },
         { status: 502 }
       );
     }
